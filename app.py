@@ -5,8 +5,14 @@ import tempfile
 import pandas as pd
 import streamlit as st
 
-from database import get_audit_history, save_qc_report, update_decision
-from parser import extract_pdf_text
+from database import (
+    get_audit_history,
+    get_audit_trail_export,
+    get_decision_history,
+    save_qc_report,
+    update_decision,
+)
+from parser import extract_pdf_pages, extract_pdf_text
 from qc_engine import run_qc_checks
 
 st.set_page_config(
@@ -77,7 +83,7 @@ st.markdown(
     <div class="qc-header">
         <div class="qc-badge">QC-01 to QC-10 • Deterministic Audit Trail</div>
         <h1>Automated Regulatory Document QC Pipeline</h1>
-        <p>SOP document compliance checks, mandatory reviewer sign-off, filtered audit logs, and CSV exports</p>
+        <p>SOP document compliance checks, mandatory reviewer sign-off, decision history, and CSV exports</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -107,15 +113,16 @@ def _style_status(val):
     return ""
 
 
-def _parse_uploaded_pdf(uploaded_file):
+def _parse_uploaded_pages(uploaded_file):
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
             tmp.write(uploaded_file.getbuffer())
             tmp_path = tmp.name
-        return extract_pdf_text(tmp_path)
-    except TypeError:
-        return extract_pdf_text(uploaded_file)
+        return extract_pdf_pages(tmp_path)
+    except Exception:
+        text = extract_pdf_text(uploaded_file)
+        return [{"page": 1, "text": text}]
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -132,13 +139,8 @@ run_clicked = action_col.button(
 
 if uploaded_file is not None and run_clicked:
     with st.spinner("Running QC-01 to QC-10 checks..."):
-        parsed_text = _parse_uploaded_pdf(uploaded_file)
-        if isinstance(parsed_text, (dict, list)):
-            parsed_payload = json.dumps(parsed_text)
-        else:
-            parsed_payload = parsed_text
-
-        report = run_qc_checks(parsed_payload)
+        pages = _parse_uploaded_pages(uploaded_file)
+        report = run_qc_checks(pages)
 
         if isinstance(report, str):
             report = json.loads(report)
@@ -214,7 +216,12 @@ if "latest_report" in st.session_state:
         st.info("No rule findings returned for this document.")
 
     st.subheader("Reviewer Decision (Audit Log)")
-    d_col, c_col = st.columns([1, 2])
+    r_col, d_col, c_col = st.columns([1.1, 1, 2.2])
+    reviewer_name = r_col.text_input(
+        "Reviewer Name",
+        placeholder="e.g. A. Kulkarni",
+        key=f"reviewer_{doc_id}",
+    )
     decision = d_col.selectbox(
         "Decision",
         ["APPROVED", "NEEDS_REVISION", "REJECTED"],
@@ -226,20 +233,43 @@ if "latest_report" in st.session_state:
         key=f"comment_{doc_id}",
     )
     if st.button("Submit Decision", type="primary"):
-        if not comment.strip():
+        if not reviewer_name.strip():
+            st.error("Reviewer name is mandatory before saving.")
+        elif not comment.strip():
             st.error("Reviewer comment is mandatory before saving.")
         else:
-            update_decision(doc_id, decision, comment.strip())
-            st.success(f"Audit log updated for Document #{doc_id}: {decision}")
+            update_decision(
+                doc_id,
+                decision,
+                comment.strip(),
+                reviewer_name=reviewer_name.strip(),
+            )
+            st.success(
+                f"Audit log updated for Document #{doc_id}: {decision} by {reviewer_name.strip()}"
+            )
             st.rerun()
+
+    doc_decisions_df = _normalize_history_df(get_decision_history(doc_id=doc_id))
+    with st.expander(f"Decision History for Document #{doc_id}", expanded=not doc_decisions_df.empty):
+        if not doc_decisions_df.empty:
+            styled_doc_decisions = (
+                doc_decisions_df.style.map(_style_status, subset=["Decision"])
+                if "Decision" in doc_decisions_df.columns
+                else doc_decisions_df
+            )
+            st.dataframe(styled_doc_decisions, use_container_width=True, hide_index=True)
+        else:
+            st.info("No decisions recorded for this document yet.")
 
 st.divider()
 st.subheader("Audit History")
 
 history_df = _normalize_history_df(get_audit_history())
+trail_export_df = _normalize_history_df(get_audit_trail_export())
+
 if not history_df.empty:
     decision_col = next(
-        (c for c in history_df.columns if "decision" in str(c).lower()),
+        (c for c in history_df.columns if "decision" in str(c).lower() and "count" not in str(c).lower()),
         None,
     )
     status_col = next(
@@ -262,7 +292,8 @@ if not history_df.empty:
         filtered_df = history_df
 
     search_term = f2.text_input(
-        "Search Filename / Comment", placeholder="e.g. sop_review.pdf"
+        "Search Filename / Reviewer / Comment",
+        placeholder="e.g. sop_review.pdf or Kulkarni",
     )
     if search_term.strip():
         mask = filtered_df.apply(
@@ -281,11 +312,27 @@ if not history_df.empty:
     )
     st.dataframe(styled_history, use_container_width=True, hide_index=True)
 
-    st.download_button(
+    exp1, exp2 = st.columns(2)
+    exp1.download_button(
         "Download Audit History (CSV)",
         data=filtered_df.to_csv(index=False).encode("utf-8"),
         file_name="audit_history.csv",
         mime="text/csv",
+        use_container_width=True,
     )
+    exp2.download_button(
+        "Download Full Audit Trail CSV (All Decisions)",
+        data=trail_export_df.to_csv(index=False).encode("utf-8"),
+        file_name="audit_trail_full.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    all_decisions_df = _normalize_history_df(get_decision_history())
+    with st.expander("Full Chronological Decision Log (All Documents)"):
+        if not all_decisions_df.empty:
+            st.dataframe(all_decisions_df, use_container_width=True, hide_index=True)
+        else:
+            st.info("No reviewer sign-offs recorded yet.")
 else:
     st.info("No audit records found yet.")
