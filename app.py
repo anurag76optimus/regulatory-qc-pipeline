@@ -104,10 +104,26 @@ def _normalize_history_df(raw_history) -> pd.DataFrame:
     df = raw_history if isinstance(raw_history, pd.DataFrame) else pd.DataFrame(raw_history)
     if df.empty:
         return df
+    df = df.loc[:, ~df.columns.duplicated()].copy()
     drop_cols = [c for c in df.columns if str(c).startswith("Unnamed")]
     if drop_cols:
         df = df.drop(columns=drop_cols)
     return df
+
+
+def _safe_scalar_text(df: pd.DataFrame, col: str, default: str = "") -> str:
+    if df is None or df.empty or col not in df.columns:
+        return default
+    col_data = df[col]
+    if isinstance(col_data, pd.DataFrame):
+        col_data = col_data.iloc[:, 0]
+    if col_data.empty:
+        return default
+    val = col_data.iloc[0]
+    if isinstance(val, pd.Series):
+        non_null = val.dropna()
+        val = non_null.iloc[0] if not non_null.empty else default
+    return default if pd.isna(val) else str(val)
 
 
 def _style_status(val):
@@ -216,9 +232,10 @@ if "latest_report" in st.session_state:
     current_history_df = _normalize_history_df(get_audit_history())
     integrity_status = "NEW"
     if not current_history_df.empty and "ID" in current_history_df.columns:
-        current_row = current_history_df[current_history_df["ID"] == doc_id]
-        if not current_row.empty and "Integrity Status" in current_row.columns:
-            integrity_status = str(current_row.iloc[0]["Integrity Status"])
+        current_row = current_history_df[
+            current_history_df["ID"].astype(str) == str(doc_id)
+        ]
+        integrity_status = _safe_scalar_text(current_row, "Integrity Status", "NEW")
 
     if integrity_status == "MODIFIED_CONTENT":
         st.warning(
