@@ -1,79 +1,261 @@
-import os
 import json
+import os
 import tempfile
+
 import pandas as pd
 import streamlit as st
-from parser import parse_pdf
+
+from database import get_audit_history, update_decision
+from parser import extract_pdf_text
 from qc_engine import run_qc_checks
-from database import init_db, save_report, update_decision, get_all_documents
 
-init_db()
-st.set_page_config(page_title="Regulatory Doc QC Pipeline", layout="wide")
+st.set_page_config(
+    page_title="Automated Regulatory Document QC Pipeline",
+    page_icon="📋",
+    layout="wide",
+)
 
-st.title("Automated Regulatory Document QC Pipeline")
-st.caption("Pharma SOP Quality Control • Deterministic Checks + Audit Trail")
+st.markdown(
+    """
+    <style>
+        .block-container {
+            padding-top: 1.75rem;
+            padding-bottom: 2.5rem;
+            max-width: 1200px;
+        }
+        .qc-header {
+            background: linear-gradient(135deg, #0F172A 0%, #0F766E 100%);
+            color: #FFFFFF;
+            padding: 1.5rem 1.75rem;
+            border-radius: 14px;
+            margin-bottom: 1.25rem;
+            box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+        }
+        .qc-badge {
+            display: inline-block;
+            background: rgba(255, 255, 255, 0.16);
+            border: 1px solid rgba(255, 255, 255, 0.25);
+            color: #F0FDFA;
+            font-size: 0.78rem;
+            font-weight: 600;
+            padding: 0.25rem 0.65rem;
+            border-radius: 999px;
+            margin-bottom: 0.65rem;
+        }
+        .qc-header h1 {
+            margin: 0;
+            font-size: 1.75rem;
+            font-weight: 700;
+            color: #FFFFFF;
+            letter-spacing: -0.02em;
+        }
+        .qc-header p {
+            margin: 0.4rem 0 0;
+            color: #E2E8F0;
+            font-size: 0.96rem;
+        }
+        div[data-testid="stMetric"] {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 12px;
+            padding: 0.9rem 1.1rem;
+            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+        }
+        div[data-testid="stMetricLabel"] {
+            color: #475569;
+            font-weight: 600;
+        }
+        div[data-testid="stMetricValue"] {
+            color: #0F172A;
+            font-weight: 700;
+        }
+        .stButton > button {
+            border-radius: 8px;
+            font-weight: 600;
+        }
+    </style>
+    <div class="qc-header">
+        <div class="qc-badge">QC-01 to QC-10 • Deterministic Audit Trail</div>
+        <h1>Automated Regulatory Document QC Pipeline</h1>
+        <p>SOP document compliance checks, mandatory reviewer sign-off, filtered audit logs, and CSV exports</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-uploaded_file = st.file_uploader("Upload Regulatory PDF (SOP)", type=["pdf"])
 
-if uploaded_file is not None and st.button("Run QC Checks", type="primary"):
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-        tmp.write(uploaded_file.read())
-        tmp_path = tmp.name
+def _normalize_history_df(raw_history) -> pd.DataFrame:
+    if raw_history is None:
+        return pd.DataFrame()
+    df = raw_history if isinstance(raw_history, pd.DataFrame) else pd.DataFrame(raw_history)
+    if df.empty:
+        return df
+    drop_cols = [c for c in df.columns if str(c).startswith("Unnamed")]
+    if drop_cols:
+        df = df.drop(columns=drop_cols)
+    return df
 
+
+def _style_status(val):
+    text = str(val).upper()
+    if "FAIL" in text or "REJECT" in text:
+        return "background-color: #FEF2F2; color: #B91C1C; font-weight: 600;"
+    if "REVIEW" in text or "REVISION" in text or "WARN" in text:
+        return "background-color: #FFFBEB; color: #B45309; font-weight: 600;"
+    if "PASS" in text or "APPROV" in text:
+        return "background-color: #F0FDFA; color: #0F766E; font-weight: 600;"
+    return ""
+
+
+def _parse_uploaded_pdf(uploaded_file):
+    tmp_path = None
     try:
-        pages = parse_pdf(tmp_path)
-        report = run_qc_checks(pages)
-        doc_id = save_report(uploaded_file.name, report)
-        st.session_state["last_doc_id"] = doc_id
-        st.session_state["last_report"] = report
-        st.success(f"QC completed! Saved as Document ID #{doc_id}")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(uploaded_file.getbuffer())
+            tmp_path = tmp.name
+        return extract_pdf_text(tmp_path)
+    except TypeError:
+        return extract_pdf_text(uploaded_file)
     finally:
-        if os.path.exists(tmp_path):
+        if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
 
-if "last_report" in st.session_state:
-    report = st.session_state["last_report"]
-    doc_id = st.session_state["last_doc_id"]
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Total Rules", report["total_rules"])
-    c2.metric("Passed", report["passed"])
-    c3.metric("Failed", report["failed"])
+upload_col, action_col = st.columns([3, 1])
+uploaded_file = upload_col.file_uploader("Upload Regulatory PDF (SOP)", type=["pdf"])
+run_clicked = action_col.button(
+    "Run QC Checks",
+    type="primary",
+    use_container_width=True,
+    disabled=(uploaded_file is None),
+)
 
-    df = pd.DataFrame(report["results"])
-    st.subheader("QC Rule Findings")
-    st.dataframe(df, use_container_width=True)
+if uploaded_file is not None and run_clicked:
+    with st.spinner("Running QC-01 to QC-10 checks..."):
+        parsed_text = _parse_uploaded_pdf(uploaded_file)
+        if isinstance(parsed_text, (dict, list)):
+            parsed_payload = json.dumps(parsed_text)
+        else:
+            parsed_payload = parsed_text
+        report = run_qc_checks(parsed_payload, filename=uploaded_file.name)
+    st.session_state["latest_report"] = report
+    st.session_state["latest_filename"] = uploaded_file.name
+    st.session_state["latest_doc_id"] = report.get("doc_id", 1)
 
-    st.download_button(
-        "Download QC Report (CSV)",
-        data=df.to_csv(index=False).encode("utf-8"),
-        file_name=f"qc_report_doc_{doc_id}.csv",
-        mime="text/csv",
+if "latest_report" in st.session_state:
+    report = st.session_state["latest_report"]
+    if isinstance(report, str):
+        report = json.loads(report)
+    doc_id = st.session_state["latest_doc_id"]
+    results_df = pd.DataFrame(report.get("results", []))
+
+    total_rules = report.get("total_rules", len(results_df))
+    passed_count = report.get(
+        "passed",
+        int((results_df["Status"].astype(str).str.upper() == "PASS").sum())
+        if not results_df.empty and "Status" in results_df.columns
+        else 0,
+    )
+    failed_count = report.get(
+        "failed",
+        int((results_df["Status"].astype(str).str.upper() == "FAIL").sum())
+        if not results_df.empty and "Status" in results_df.columns
+        else 0,
     )
 
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Rules", total_rules)
+    m2.metric("Passed", passed_count)
+    m3.metric("Failed", failed_count)
+    m4.metric("Overall Status", report.get("overall_status", "COMPLETED"))
+
+    st.subheader("QC Rule Findings")
+    if not results_df.empty:
+        styled_results = (
+            results_df.style.map(_style_status, subset=["Status"])
+            if "Status" in results_df.columns
+            else results_df
+        )
+        st.dataframe(styled_results, use_container_width=True, hide_index=True)
+
+        st.download_button(
+            "Download QC Report (CSV)",
+            data=results_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"qc_report_doc_{doc_id}.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("No rule findings returned for this document.")
+
     st.subheader("Reviewer Decision (Audit Log)")
-    col1, col2 = st.columns([1, 2])
-    decision = col1.selectbox("Decision", ["APPROVED", "REJECTED", "NEEDS_REVISION"])
-    comment = col2.text_input("Mandatory Reviewer Comment")
-    if st.button("Submit Decision"):
+    d_col, c_col = st.columns([1, 2])
+    decision = d_col.selectbox(
+        "Decision",
+        ["APPROVED", "NEEDS_REVISION", "REJECTED"],
+        key=f"decision_{doc_id}",
+    )
+    comment = c_col.text_input(
+        "Mandatory Reviewer Comment",
+        placeholder="Enter audit note or required revision details...",
+        key=f"comment_{doc_id}",
+    )
+    if st.button("Submit Decision", type="primary"):
         if not comment.strip():
-            st.error("Comment likhna zaroori hai.")
+            st.error("Reviewer comment is mandatory before saving.")
         else:
             update_decision(doc_id, decision, comment.strip())
-            st.success(f"Audit log updated: {decision}")
+            st.success(f"Audit log updated for Document #{doc_id}: {decision}")
+            st.rerun()
 
 st.divider()
 st.subheader("Audit History")
-docs = get_all_documents()
-if docs:
-    summary_df = pd.DataFrame([{
-        "ID": d["id"],
-        "Filename": d["filename"],
-        "QC Status": d["overall_status"],
-        "Reviewer Decision": d["reviewer_decision"],
-        "Comment": d["reviewer_comment"],
-        "Timestamp": d["created_at"],
-    } for d in docs])
-    st.dataframe(summary_df, use_container_width=True)
+
+history_df = _normalize_history_df(get_audit_history())
+if not history_df.empty:
+    decision_col = next(
+        (c for c in history_df.columns if "decision" in str(c).lower()),
+        None,
+    )
+    status_col = next(
+        (c for c in history_df.columns if "status" in str(c).lower()),
+        None,
+    )
+
+    f1, f2, f3 = st.columns([1.2, 1.2, 1.2])
+    if decision_col:
+        options = ["All"] + sorted(history_df[decision_col].dropna().astype(str).unique().tolist())
+        selected_decision = f1.selectbox("Filter by Decision", options)
+        filtered_df = (
+            history_df
+            if selected_decision == "All"
+            else history_df[history_df[decision_col].astype(str) == selected_decision]
+        )
+    else:
+        filtered_df = history_df
+
+    search_term = f2.text_input("Search Filename / Comment", placeholder="e.g. sop_review.pdf")
+    if search_term.strip():
+        mask = filtered_df.apply(
+            lambda row: search_term.lower() in " ".join(row.astype(str)).lower(),
+            axis=1,
+        )
+        filtered_df = filtered_df[mask]
+
+    f3.metric("Matching Records", len(filtered_df))
+
+    style_targets = [c for c in [status_col, decision_col] if c is not None]
+    styled_history = (
+        filtered_df.style.map(_style_status, subset=style_targets)
+        if style_targets
+        else filtered_df
+    )
+    st.dataframe(styled_history, use_container_width=True, hide_index=True)
+
+    st.download_button(
+        "Download Audit History (CSV)",
+        data=filtered_df.to_csv(index=False).encode("utf-8"),
+        file_name="audit_history.csv",
+        mime="text/csv",
+    )
 else:
-    st.info("Abhi tak koi document check nahi hua hai.")
+    st.info("No audit records found yet.")
