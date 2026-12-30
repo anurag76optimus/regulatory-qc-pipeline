@@ -26,6 +26,8 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS audit_documents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 filename TEXT NOT NULL,
+                file_sha256 TEXT,
+                integrity_status TEXT NOT NULL DEFAULT 'NEW',
                 overall_status TEXT NOT NULL,
                 total_rules INTEGER NOT NULL DEFAULT 10,
                 passed INTEGER NOT NULL DEFAULT 0,
@@ -59,11 +61,44 @@ def init_db() -> None:
         }
         if "reviewer_name" not in existing_cols:
             conn.execute("ALTER TABLE audit_documents ADD COLUMN reviewer_name TEXT")
+        if "file_sha256" not in existing_cols:
+            conn.execute("ALTER TABLE audit_documents ADD COLUMN file_sha256 TEXT")
+        if "integrity_status" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE audit_documents ADD COLUMN integrity_status TEXT NOT NULL DEFAULT 'NEW'"
+            )
 
         conn.commit()
 
 
-def save_qc_report(filename: str, report: Dict[str, Any]) -> int:
+def classify_integrity(conn: sqlite3.Connection, filename: str, file_sha256: Optional[str]) -> str:
+    if not file_sha256:
+        return "UNHASHED"
+
+    same_hash_rows = conn.execute(
+        "SELECT id, filename FROM audit_documents WHERE file_sha256 = ? ORDER BY id DESC",
+        (file_sha256,),
+    ).fetchall()
+    if same_hash_rows:
+        if any(r["filename"] == filename for r in same_hash_rows):
+            return "DUPLICATE_EXACT"
+        return "REUPLOAD_SAME_HASH"
+
+    same_name_rows = conn.execute(
+        "SELECT id FROM audit_documents WHERE filename = ? ORDER BY id DESC",
+        (filename,),
+    ).fetchall()
+    if same_name_rows:
+        return "MODIFIED_CONTENT"
+
+    return "NEW"
+
+
+def save_qc_report(
+    filename: str,
+    report: Dict[str, Any],
+    file_sha256: Optional[str] = None,
+) -> int:
     init_db()
     now = _utc_now_iso()
     total_rules = int(report.get("total_rules", len(report.get("results", []))))
@@ -73,18 +108,62 @@ def save_qc_report(filename: str, report: Dict[str, Any]) -> int:
     report_json = json.dumps(report, ensure_ascii=False)
 
     with get_connection() as conn:
+        integrity_status = classify_integrity(conn, filename, file_sha256)
         cursor = conn.execute(
             """
             INSERT INTO audit_documents (
-                filename, overall_status, total_rules, passed, failed,
+                filename, file_sha256, integrity_status,
+                overall_status, total_rules, passed, failed,
                 report_json, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (filename, overall_status, total_rules, passed, failed, report_json, now),
+            (
+                filename,
+                file_sha256,
+                integrity_status,
+                overall_status,
+                total_rules,
+                passed,
+                failed,
+                report_json,
+                now,
+            ),
         )
         conn.commit()
         return int(cursor.lastrowid)
+
+
+def get_hash_matches(filename: str, file_sha256: Optional[str], exclude_doc_id: Optional[int] = None) -> pd.DataFrame:
+    init_db()
+    clauses = []
+    params: List[Any] = []
+
+    if file_sha256:
+        clauses.append("file_sha256 = ?")
+        params.append(file_sha256)
+    clauses.append("filename = ?")
+    params.append(filename)
+
+    where_sql = "(" + " OR ".join(clauses) + ")"
+    if exclude_doc_id is not None:
+        where_sql += " AND id != ?"
+        params.append(int(exclude_doc_id))
+
+    query = f"""
+        SELECT
+            id AS "Doc ID",
+            filename AS "Filename",
+            integrity_status AS "Integrity Status",
+            reviewer_decision AS "Latest Decision",
+            SUBSTR(COALESCE(file_sha256, ''), 1, 12) AS "SHA-256 (Short)",
+            created_at AS "Uploaded At"
+        FROM audit_documents
+        WHERE {where_sql}
+        ORDER BY id DESC
+    """
+    with get_connection() as conn:
+        return pd.read_sql_query(query, conn, params=params)
 
 
 def update_decision(
@@ -129,6 +208,8 @@ def get_audit_history(decision: Optional[str] = None) -> pd.DataFrame:
         SELECT
             d.id AS "ID",
             d.filename AS "Filename",
+            d.integrity_status AS "Integrity Status",
+            SUBSTR(COALESCE(d.file_sha256, ''), 1, 12) AS "SHA-256",
             d.overall_status AS "QC Status",
             d.total_rules AS "Total Rules",
             d.passed AS "Passed",
@@ -182,6 +263,8 @@ def get_audit_trail_export() -> pd.DataFrame:
         SELECT
             d.id AS "Document ID",
             d.filename AS "Filename",
+            d.file_sha256 AS "SHA-256 Hash",
+            d.integrity_status AS "Integrity Status",
             d.overall_status AS "QC Status",
             d.total_rules AS "Total Rules",
             d.passed AS "Passed",
