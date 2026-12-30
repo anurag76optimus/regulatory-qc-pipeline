@@ -328,3 +328,74 @@ history_df = _normalize_history_df(get_audit_history())
 trail_export_df = _normalize_history_df(get_audit_trail_export())
 
 if not history_df.empty:
+    decision_col = next(
+        (
+            c
+            for c in history_df.columns
+            if "decision" in str(c).lower() and "count" not in str(c).lower()
+        ),
+        None,
+    )
+    status_col = next(
+        (c for c in history_df.columns if "status" in str(c).lower()),
+        None,
+    )
+
+    f1, f2, f3 = st.columns([1.2, 1.2, 1.2])
+    if decision_col:
+        options = ["All"] + sorted(
+            history_df[decision_col].dropna().astype(str).unique().tolist()
+        )
+        selected_decision = f1.selectbox("Filter by Decision", options)
+        filtered_df = (
+            history_df
+            if selected_decision == "All"
+            else history_df[history_df[decision_col].astype(str) == selected_decision]
+        )
+    else:
+        filtered_df = history_df
+
+    search_term = str(
+        f2.text_input(
+            "Search Filename / Hash / Reviewer",
+            placeholder="e.g. sop_review.pdf or MODIFIED_CONTENT",
+        )
+        or ""
+    ).strip()
+    if search_term:
+        mask = filtered_df.apply(
+            lambda row: search_term.lower() in " ".join(row.astype(str)).lower(),
+            axis=1,
+        )
+        filtered_df = filtered_df[mask]
+
+    f3.metric("Matching Records", len(filtered_df))
+
+    style_targets = [c for c in [status_col, "Integrity Status", decision_col] if c is not None]
+    styled_history = _safe_style_dataframe(filtered_df, style_targets)
+    st.dataframe(styled_history, use_container_width=True, hide_index=True)
+
+    exp1, exp2 = st.columns(2)
+    exp1.download_button(
+        "Download Audit History (CSV)",
+        data=filtered_df.to_csv(index=False).encode("utf-8"),
+        file_name="audit_history.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+    exp2.download_button(
+        "Download Full Audit Trail CSV (With SHA-256)",
+        data=trail_export_df.to_csv(index=False).encode("utf-8"),
+        file_name="audit_trail_full.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    all_decisions_df = _normalize_history_df(get_decision_history())
+    with st.expander("Full Chronological Decision Log (All Documents)"):
+        if not all_decisions_df.empty:
+            st.dataframe(all_decisions_df, use_container_width=True, hide_index=True)
+        else:
+            st.info("No reviewer sign-offs recorded yet.")
+else:
+    st.info("No audit records found yet.")
