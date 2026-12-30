@@ -5,7 +5,7 @@ import tempfile
 import pandas as pd
 import streamlit as st
 
-from database import get_audit_history, update_decision
+from database import get_audit_history, save_qc_report, update_decision
 from parser import extract_pdf_text
 from qc_engine import run_qc_checks
 
@@ -137,10 +137,35 @@ if uploaded_file is not None and run_clicked:
             parsed_payload = json.dumps(parsed_text)
         else:
             parsed_payload = parsed_text
-        report = run_qc_checks(parsed_payload, filename=uploaded_file.name)
+
+        try:
+            report = run_qc_checks(parsed_payload, filename=uploaded_file.name)
+        except TypeError:
+            report = run_qc_checks(parsed_payload)
+
+        if isinstance(report, str):
+            report = json.loads(report)
+
+        if isinstance(report, list):
+            report = {
+                "results": report,
+                "total_rules": len(report),
+                "passed": sum(
+                    1 for r in report if str(r.get("Status", r.get("status", ""))).upper() == "PASS"
+                ),
+                "failed": sum(
+                    1 for r in report if str(r.get("Status", r.get("status", ""))).upper() == "FAIL"
+                ),
+                "overall_status": "COMPLETED",
+            }
+
+        doc_id = report.get("doc_id")
+        if doc_id is None:
+            doc_id = save_qc_report(uploaded_file.name, report)
+
     st.session_state["latest_report"] = report
     st.session_state["latest_filename"] = uploaded_file.name
-    st.session_state["latest_doc_id"] = report.get("doc_id", 1)
+    st.session_state["latest_doc_id"] = doc_id
 
 if "latest_report" in st.session_state:
     report = st.session_state["latest_report"]
