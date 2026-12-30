@@ -123,26 +123,12 @@ def _safe_scalar_text(df: pd.DataFrame, col: str, default: str = "") -> str:
     if isinstance(val, pd.Series):
         non_null = val.dropna()
         val = non_null.iloc[0] if not non_null.empty else default
-    return default if pd.isna(val) else str(val)
-
-
-def _style_status(val):
-    if isinstance(val, (pd.Series, pd.DataFrame)):
-        return ""
-    text = str(val).upper()
-    if "FAIL" in text or "REJECT" in text or "MODIFIED" in text:
-        return "background-color: #FEF2F2; color: #B91C1C; font-weight: 600;"
-    if (
-        "REVIEW" in text
-        or "REVISION" in text
-        or "WARN" in text
-        or "DUPLICATE" in text
-        or "REUPLOAD" in text
-    ):
-        return "background-color: #FFFBEB; color: #B45309; font-weight: 600;"
-    if "PASS" in text or "APPROV" in text or "NEW" in text:
-        return "background-color: #F0FDFA; color: #0F766E; font-weight: 600;"
-    return ""
+    try:
+        if pd.isna(val):
+            return default
+    except Exception:
+        pass
+    return str(val)
 
 
 def _parse_uploaded_pages(uploaded_file):
@@ -158,18 +144,6 @@ def _parse_uploaded_pages(uploaded_file):
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
-
-
-def _safe_style_dataframe(df: pd.DataFrame, target_cols):
-    if df.empty:
-        return df
-    valid_cols = [c for c in target_cols if c in df.columns]
-    if not valid_cols:
-        return df
-    try:
-        return df.style.map(_style_status, subset=valid_cols)
-    except Exception:
-        return df
 
 
 upload_col, action_col = st.columns([3, 1])
@@ -257,31 +231,33 @@ if "latest_report" in st.session_state:
         with st.expander(f"Prior Hash / Filename Matches ({len(matches_df)})", expanded=False):
             st.dataframe(matches_df, use_container_width=True, hide_index=True)
 
-    total_rules = report.get("total_rules", len(results_df))
-    passed_count = report.get(
-        "passed",
-        int((results_df["Status"].astype(str).str.upper() == "PASS").sum())
-        if not results_df.empty and "Status" in results_df.columns
-        else 0,
+    total_rules = int(report.get("total_rules", len(results_df)))
+    passed_count = int(
+        report.get(
+            "passed",
+            int((results_df["Status"].astype(str).str.upper() == "PASS").sum())
+            if not results_df.empty and "Status" in results_df.columns
+            else 0,
+        )
     )
-    failed_count = report.get(
-        "failed",
-        int((results_df["Status"].astype(str).str.upper() == "FAIL").sum())
-        if not results_df.empty and "Status" in results_df.columns
-        else 0,
+    failed_count = int(
+        report.get(
+            "failed",
+            int((results_df["Status"].astype(str).str.upper() == "FAIL").sum())
+            if not results_df.empty and "Status" in results_df.columns
+            else 0,
+        )
     )
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Total Rules", total_rules)
     m2.metric("Passed", passed_count)
     m3.metric("Failed", failed_count)
-    m4.metric("Overall Status", report.get("overall_status", "COMPLETED"))
+    m4.metric("Overall Status", str(report.get("overall_status", "COMPLETED")))
 
     st.subheader("QC Rule Findings")
     if not results_df.empty:
-        styled_results = _safe_style_dataframe(results_df, ["Status"])
-        st.dataframe(styled_results, use_container_width=True, hide_index=True)
-
+        st.dataframe(results_df, use_container_width=True, hide_index=True)
         st.download_button(
             "Download QC Report (CSV)",
             data=results_df.to_csv(index=False).encode("utf-8"),
@@ -333,8 +309,7 @@ if "latest_report" in st.session_state:
         expanded=not doc_decisions_df.empty,
     ):
         if not doc_decisions_df.empty:
-            styled_doc_decisions = _safe_style_dataframe(doc_decisions_df, ["Decision"])
-            st.dataframe(styled_doc_decisions, use_container_width=True, hide_index=True)
+            st.dataframe(doc_decisions_df, use_container_width=True, hide_index=True)
         else:
             st.info("No decisions recorded for this document yet.")
 
@@ -351,10 +326,6 @@ if not history_df.empty:
             for c in history_df.columns
             if "decision" in str(c).lower() and "count" not in str(c).lower()
         ),
-        None,
-    )
-    status_col = next(
-        (c for c in history_df.columns if "status" in str(c).lower()),
         None,
     )
 
@@ -388,9 +359,7 @@ if not history_df.empty:
 
     f3.metric("Matching Records", len(filtered_df))
 
-    style_targets = [c for c in [status_col, "Integrity Status", decision_col] if c is not None]
-    styled_history = _safe_style_dataframe(filtered_df, style_targets)
-    st.dataframe(styled_history, use_container_width=True, hide_index=True)
+    st.dataframe(filtered_df, use_container_width=True, hide_index=True)
 
     exp1, exp2 = st.columns(2)
     exp1.download_button(
