@@ -1,52 +1,105 @@
-import sqlite3
 import json
+import os
+import sqlite3
 from datetime import datetime
+from typing import Any, Dict, List, Optional
 
-DB_PATH = "qc_audit.db"
+import pandas as pd
 
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS documents (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filename TEXT,
-            overall_status TEXT,
-            report_json TEXT,
-            reviewer_decision TEXT DEFAULT 'PENDING',
-            reviewer_comment TEXT DEFAULT '',
-            created_at TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
+DB_PATH = os.getenv("QC_DB_PATH", "audit_trail.db")
 
-def save_report(filename: str, report: dict) -> int:
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO documents (filename, overall_status, report_json, created_at)
-        VALUES (?, ?, ?, ?)
-    """, (filename, report["overall_status"], json.dumps(report), datetime.utcnow().isoformat()))
-    doc_id = cur.lastrowid
-    conn.commit()
-    conn.close()
-    return doc_id
 
-def update_decision(doc_id: int, decision: str, comment: str):
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("""
-        UPDATE documents SET reviewer_decision = ?, reviewer_comment = ?
-        WHERE id = ?
-    """, (decision, comment, doc_id))
-    conn.commit()
-    conn.close()
-
-def get_all_documents():
-    conn = sqlite3.connect(DB_PATH)
+def get_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    rows = cur.execute("SELECT * FROM documents ORDER BY id DESC").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    return conn
+
+
+def init_db() -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL,
+                overall_status TEXT NOT NULL,
+                total_rules INTEGER NOT NULL DEFAULT 10,
+                passed INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
+                report_json TEXT,
+                reviewer_decision TEXT,
+                reviewer_comment TEXT,
+                reviewed_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def save_qc_report(filename: str, report: Dict[str, Any]) -> int:
+    init_db()
+    now = datetime.utcnow().isoformat(timespec="seconds") + "Z"
+    total_rules = int(report.get("total_rules", len(report.get("results", []))))
+    passed = int(report.get("passed", 0))
+    failed = int(report.get("failed", 0))
+    overall_status = str(report.get("overall_status", "COMPLETED"))
+    report_json = json.dumps(report, ensure_ascii=False)
+
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO audit_documents (
+                filename, overall_status, total_rules, passed, failed,
+                report_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (filename, overall_status, total_rules, passed, failed, report_json, now),
+        )
+        conn.commit()
+        return int(cursor.lastrowid)
+
+
+def update_decision(doc_id: int, decision: str, comment: str) -> None:
+    init_db()
+    now = datetime.utcnow().isoformat(timespec="seconds") + "Z"
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE audit_documents
+            SET reviewer_decision = ?,
+                reviewer_comment = ?,
+                reviewed_at = ?
+            WHERE id = ?
+            """,
+            (decision, comment, now, int(doc_id)),
+        )
+        conn.commit()
+
+
+def get_audit_history(decision: Optional[str] = None) -> pd.DataFrame:
+    init_db()
+    query = """
+        SELECT
+            id AS "ID",
+            filename AS "Filename",
+            overall_status AS "QC Status",
+            total_rules AS "Total Rules",
+            passed AS "Passed",
+            failed AS "Failed",
+            reviewer_decision AS "Reviewer Decision",
+            reviewer_comment AS "Reviewer Comment",
+            reviewed_at AS "Reviewed At",
+            created_at AS "Created At"
+        FROM audit_documents
+    """
+    params: List[Any] = []
+    if decision and decision != "All":
+        query += " WHERE reviewer_decision = ?"
+        params.append(decision)
+    query += " ORDER BY id DESC"
+
+    with get_connection() as conn:
+        df = pd.read_sql_query(query, conn, params=params)
+    return df
