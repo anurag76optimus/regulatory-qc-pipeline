@@ -138,10 +138,7 @@ if uploaded_file is not None and run_clicked:
         else:
             parsed_payload = parsed_text
 
-        try:
-            report = run_qc_checks(parsed_payload, filename=uploaded_file.name)
-        except TypeError:
-            report = run_qc_checks(parsed_payload)
+        report = run_qc_checks(parsed_payload)
 
         if isinstance(report, str):
             report = json.loads(report)
@@ -151,10 +148,14 @@ if uploaded_file is not None and run_clicked:
                 "results": report,
                 "total_rules": len(report),
                 "passed": sum(
-                    1 for r in report if str(r.get("Status", r.get("status", ""))).upper() == "PASS"
+                    1
+                    for r in report
+                    if str(r.get("Status", r.get("status", ""))).upper() == "PASS"
                 ),
                 "failed": sum(
-                    1 for r in report if str(r.get("Status", r.get("status", ""))).upper() == "FAIL"
+                    1
+                    for r in report
+                    if str(r.get("Status", r.get("status", ""))).upper() == "FAIL"
                 ),
                 "overall_status": "COMPLETED",
             }
@@ -248,7 +249,9 @@ if not history_df.empty:
 
     f1, f2, f3 = st.columns([1.2, 1.2, 1.2])
     if decision_col:
-        options = ["All"] + sorted(history_df[decision_col].dropna().astype(str).unique().tolist())
+        options = ["All"] + sorted(
+            history_df[decision_col].dropna().astype(str).unique().tolist()
+        )
         selected_decision = f1.selectbox("Filter by Decision", options)
         filtered_df = (
             history_df
@@ -258,7 +261,9 @@ if not history_df.empty:
     else:
         filtered_df = history_df
 
-    search_term = f2.text_input("Search Filename / Comment", placeholder="e.g. sop_review.pdf")
+    search_term = f2.text_input(
+        "Search Filename / Comment", placeholder="e.g. sop_review.pdf"
+    )
     if search_term.strip():
         mask = filtered_df.apply(
             lambda row: search_term.lower() in " ".join(row.astype(str)).lower(),
