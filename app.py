@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -9,6 +10,7 @@ from database import (
     get_audit_history,
     get_audit_trail_export,
     get_decision_history,
+    get_hash_matches,
     save_qc_report,
     update_decision,
 )
@@ -83,11 +85,15 @@ st.markdown(
     <div class="qc-header">
         <div class="qc-badge">QC-01 to QC-10 • Deterministic Audit Trail</div>
         <h1>Automated Regulatory Document QC Pipeline</h1>
-        <p>SOP document compliance checks, mandatory reviewer sign-off, decision history, and CSV exports</p>
+        <p>SOP document compliance checks, SHA-256 integrity flags, decision history, and CSV exports</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
+
+
+def _compute_sha256(file_bytes: bytes) -> str:
+    return hashlib.sha256(file_bytes).hexdigest()
 
 
 def _normalize_history_df(raw_history) -> pd.DataFrame:
@@ -104,11 +110,11 @@ def _normalize_history_df(raw_history) -> pd.DataFrame:
 
 def _style_status(val):
     text = str(val).upper()
-    if "FAIL" in text or "REJECT" in text:
+    if "FAIL" in text or "REJECT" in text or "MODIFIED" in text:
         return "background-color: #FEF2F2; color: #B91C1C; font-weight: 600;"
-    if "REVIEW" in text or "REVISION" in text or "WARN" in text:
+    if "REVIEW" in text or "REVISION" in text or "WARN" in text or "DUPLICATE" in text or "REUPLOAD" in text:
         return "background-color: #FFFBEB; color: #B45309; font-weight: 600;"
-    if "PASS" in text or "APPROV" in text:
+    if "PASS" in text or "APPROV" in text or "NEW" in text:
         return "background-color: #F0FDFA; color: #0F766E; font-weight: 600;"
     return ""
 
@@ -138,7 +144,9 @@ run_clicked = action_col.button(
 )
 
 if uploaded_file is not None and run_clicked:
-    with st.spinner("Running QC-01 to QC-10 checks..."):
+    with st.spinner("Computing SHA-256 and running QC-01 to QC-10 checks..."):
+        raw_bytes = bytes(uploaded_file.getbuffer())
+        file_sha256 = _compute_sha256(raw_bytes)
         pages = _parse_uploaded_pages(uploaded_file)
         report = run_qc_checks(pages)
 
@@ -164,18 +172,56 @@ if uploaded_file is not None and run_clicked:
 
         doc_id = report.get("doc_id")
         if doc_id is None:
-            doc_id = save_qc_report(uploaded_file.name, report)
+            doc_id = save_qc_report(uploaded_file.name, report, file_sha256=file_sha256)
 
     st.session_state["latest_report"] = report
     st.session_state["latest_filename"] = uploaded_file.name
     st.session_state["latest_doc_id"] = doc_id
+    st.session_state["latest_sha256"] = file_sha256
 
 if "latest_report" in st.session_state:
     report = st.session_state["latest_report"]
     if isinstance(report, str):
         report = json.loads(report)
     doc_id = st.session_state["latest_doc_id"]
+    latest_filename = st.session_state.get("latest_filename", "")
+    latest_sha256 = st.session_state.get("latest_sha256", "")
     results_df = pd.DataFrame(report.get("results", []))
+
+    matches_df = _normalize_history_df(
+        get_hash_matches(latest_filename, latest_sha256, exclude_doc_id=doc_id)
+    )
+    current_history_df = _normalize_history_df(get_audit_history())
+    current_row = (
+        current_history_df[current_history_df["ID"] == doc_id]
+        if not current_history_df.empty and "ID" in current_history_df.columns
+        else pd.DataFrame()
+    )
+    integrity_status = (
+        str(current_row.iloc[0]["Integrity Status"])
+        if not current_row.empty and "Integrity Status" in current_row.columns
+        else "NEW"
+    )
+
+    if integrity_status == "MODIFIED_CONTENT":
+        st.warning(
+            f"Modified content detected for `{latest_filename}`: SHA-256 differs from previous uploads with this filename."
+        )
+    elif integrity_status == "DUPLICATE_EXACT":
+        st.info(
+            f"Exact duplicate detected: `{latest_filename}` matches a previously audited SHA-256 hash."
+        )
+    elif integrity_status == "REUPLOAD_SAME_HASH":
+        st.info(
+            f"Same content under a new filename: SHA-256 matches an earlier upload."
+        )
+
+    if latest_sha256:
+        st.caption(f"SHA-256: `{latest_sha256}` • Integrity Flag: `{integrity_status}`")
+
+    if not matches_df.empty:
+        with st.expander(f"Prior Hash / Filename Matches ({len(matches_df)})", expanded=False):
+            st.dataframe(matches_df, use_container_width=True, hide_index=True)
 
     total_rules = report.get("total_rules", len(results_df))
     passed_count = report.get(
@@ -292,8 +338,8 @@ if not history_df.empty:
         filtered_df = history_df
 
     search_term = f2.text_input(
-        "Search Filename / Reviewer / Comment",
-        placeholder="e.g. sop_review.pdf or Kulkarni",
+        "Search Filename / Hash / Reviewer",
+        placeholder="e.g. sop_review.pdf or MODIFIED_CONTENT",
     )
     if search_term.strip():
         mask = filtered_df.apply(
@@ -304,7 +350,7 @@ if not history_df.empty:
 
     f3.metric("Matching Records", len(filtered_df))
 
-    style_targets = [c for c in [status_col, decision_col] if c is not None]
+    style_targets = [c for c in [status_col, "Integrity Status", decision_col] if c in filtered_df.columns]
     styled_history = (
         filtered_df.style.map(_style_status, subset=style_targets)
         if style_targets
@@ -321,7 +367,7 @@ if not history_df.empty:
         use_container_width=True,
     )
     exp2.download_button(
-        "Download Full Audit Trail CSV (All Decisions)",
+        "Download Full Audit Trail CSV (With SHA-256)",
         data=trail_export_df.to_csv(index=False).encode("utf-8"),
         file_name="audit_trail_full.csv",
         mime="text/csv",
