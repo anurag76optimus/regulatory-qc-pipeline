@@ -108,7 +108,7 @@ def _normalize_history_df(raw_history) -> pd.DataFrame:
     drop_cols = [c for c in df.columns if str(c).startswith("Unnamed")]
     if drop_cols:
         df = df.drop(columns=drop_cols)
-    return df
+    return df.reset_index(drop=True)
 
 
 def _safe_scalar_text(df: pd.DataFrame, col: str, default: str = "") -> str:
@@ -129,6 +129,38 @@ def _safe_scalar_text(df: pd.DataFrame, col: str, default: str = "") -> str:
     except Exception:
         pass
     return str(val)
+
+
+def _style_status(val):
+    if isinstance(val, (pd.Series, pd.DataFrame)):
+        return ""
+    text = str(val).strip().upper()
+    if "FAIL" in text or "REJECT" in text or "MODIFIED" in text:
+        return "background-color: #FEE2E2; color: #991B1B; font-weight: 700;"
+    if (
+        "REVIEW" in text
+        or "REVISION" in text
+        or "WARN" in text
+        or "DUPLICATE" in text
+        or "REUPLOAD" in text
+    ):
+        return "background-color: #FEF3C7; color: #92400E; font-weight: 700;"
+    if "PASS" in text or "APPROV" in text or "NEW" in text:
+        return "background-color: #DCFCE7; color: #166534; font-weight: 700;"
+    return ""
+
+
+def _safe_style_dataframe(df: pd.DataFrame, target_cols):
+    if df is None or df.empty:
+        return df
+    clean_df = df.loc[:, ~df.columns.duplicated()].reset_index(drop=True)
+    styler = clean_df.style
+    applied = False
+    for col in target_cols:
+        if col in clean_df.columns:
+            styler = styler.map(_style_status, subset=[col])
+            applied = True
+    return styler if applied else clean_df
 
 
 def _parse_uploaded_pages(uploaded_file):
@@ -229,7 +261,11 @@ if "latest_report" in st.session_state:
 
     if not matches_df.empty:
         with st.expander(f"Prior Hash / Filename Matches ({len(matches_df)})", expanded=False):
-            st.dataframe(matches_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                _safe_style_dataframe(matches_df, ["Integrity Status", "Latest Decision"]),
+                use_container_width=True,
+                hide_index=True,
+            )
 
     total_rules = int(report.get("total_rules", len(results_df)))
     passed_count = int(
@@ -257,7 +293,11 @@ if "latest_report" in st.session_state:
 
     st.subheader("QC Rule Findings")
     if not results_df.empty:
-        st.dataframe(results_df, use_container_width=True, hide_index=True)
+        st.dataframe(
+            _safe_style_dataframe(results_df, ["Status"]),
+            use_container_width=True,
+            hide_index=True,
+        )
         st.download_button(
             "Download QC Report (CSV)",
             data=results_df.to_csv(index=False).encode("utf-8"),
@@ -309,7 +349,11 @@ if "latest_report" in st.session_state:
         expanded=not doc_decisions_df.empty,
     ):
         if not doc_decisions_df.empty:
-            st.dataframe(doc_decisions_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                _safe_style_dataframe(doc_decisions_df, ["Decision"]),
+                use_container_width=True,
+                hide_index=True,
+            )
         else:
             st.info("No decisions recorded for this document yet.")
 
@@ -359,7 +403,14 @@ if not history_df.empty:
 
     f3.metric("Matching Records", len(filtered_df))
 
-    st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+    st.dataframe(
+        _safe_style_dataframe(
+            filtered_df,
+            ["QC Status", "Integrity Status", "Reviewer Decision"],
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
 
     exp1, exp2 = st.columns(2)
     exp1.download_button(
@@ -380,7 +431,11 @@ if not history_df.empty:
     all_decisions_df = _normalize_history_df(get_decision_history())
     with st.expander("Full Chronological Decision Log (All Documents)"):
         if not all_decisions_df.empty:
-            st.dataframe(all_decisions_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                _safe_style_dataframe(all_decisions_df, ["Decision"]),
+                use_container_width=True,
+                hide_index=True,
+            )
         else:
             st.info("No reviewer sign-offs recorded yet.")
 else:
