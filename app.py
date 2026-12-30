@@ -99,6 +99,8 @@ def _compute_sha256(file_bytes: bytes) -> str:
 def _normalize_history_df(raw_history) -> pd.DataFrame:
     if raw_history is None:
         return pd.DataFrame()
+    if isinstance(raw_history, pd.Series):
+        return raw_history.to_frame().T if not raw_history.empty else pd.DataFrame()
     df = raw_history if isinstance(raw_history, pd.DataFrame) else pd.DataFrame(raw_history)
     if df.empty:
         return df
@@ -109,10 +111,18 @@ def _normalize_history_df(raw_history) -> pd.DataFrame:
 
 
 def _style_status(val):
+    if isinstance(val, (pd.Series, pd.DataFrame)):
+        return ""
     text = str(val).upper()
     if "FAIL" in text or "REJECT" in text or "MODIFIED" in text:
         return "background-color: #FEF2F2; color: #B91C1C; font-weight: 600;"
-    if "REVIEW" in text or "REVISION" in text or "WARN" in text or "DUPLICATE" in text or "REUPLOAD" in text:
+    if (
+        "REVIEW" in text
+        or "REVISION" in text
+        or "WARN" in text
+        or "DUPLICATE" in text
+        or "REUPLOAD" in text
+    ):
         return "background-color: #FFFBEB; color: #B45309; font-weight: 600;"
     if "PASS" in text or "APPROV" in text or "NEW" in text:
         return "background-color: #F0FDFA; color: #0F766E; font-weight: 600;"
@@ -132,6 +142,18 @@ def _parse_uploaded_pages(uploaded_file):
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+def _safe_style_dataframe(df: pd.DataFrame, target_cols):
+    if df.empty:
+        return df
+    valid_cols = [c for c in target_cols if c in df.columns]
+    if not valid_cols:
+        return df
+    try:
+        return df.style.map(_style_status, subset=valid_cols)
+    except Exception:
+        return df
 
 
 upload_col, action_col = st.columns([3, 1])
@@ -184,24 +206,19 @@ if "latest_report" in st.session_state:
     if isinstance(report, str):
         report = json.loads(report)
     doc_id = st.session_state["latest_doc_id"]
-    latest_filename = st.session_state.get("latest_filename", "")
-    latest_sha256 = st.session_state.get("latest_sha256", "")
-    results_df = pd.DataFrame(report.get("results", []))
+    latest_filename = str(st.session_state.get("latest_filename", ""))
+    latest_sha256 = str(st.session_state.get("latest_sha256", ""))
+    results_df = _normalize_history_df(report.get("results", []))
 
     matches_df = _normalize_history_df(
         get_hash_matches(latest_filename, latest_sha256, exclude_doc_id=doc_id)
     )
     current_history_df = _normalize_history_df(get_audit_history())
-    current_row = (
-        current_history_df[current_history_df["ID"] == doc_id]
-        if not current_history_df.empty and "ID" in current_history_df.columns
-        else pd.DataFrame()
-    )
-    integrity_status = (
-        str(current_row.iloc[0]["Integrity Status"])
-        if not current_row.empty and "Integrity Status" in current_row.columns
-        else "NEW"
-    )
+    integrity_status = "NEW"
+    if not current_history_df.empty and "ID" in current_history_df.columns:
+        current_row = current_history_df[current_history_df["ID"] == doc_id]
+        if not current_row.empty and "Integrity Status" in current_row.columns:
+            integrity_status = str(current_row.iloc[0]["Integrity Status"])
 
     if integrity_status == "MODIFIED_CONTENT":
         st.warning(
@@ -213,7 +230,7 @@ if "latest_report" in st.session_state:
         )
     elif integrity_status == "REUPLOAD_SAME_HASH":
         st.info(
-            f"Same content under a new filename: SHA-256 matches an earlier upload."
+            "Same content under a new filename: SHA-256 matches an earlier upload."
         )
 
     if latest_sha256:
@@ -245,11 +262,7 @@ if "latest_report" in st.session_state:
 
     st.subheader("QC Rule Findings")
     if not results_df.empty:
-        styled_results = (
-            results_df.style.map(_style_status, subset=["Status"])
-            if "Status" in results_df.columns
-            else results_df
-        )
+        styled_results = _safe_style_dataframe(results_df, ["Status"])
         st.dataframe(styled_results, use_container_width=True, hide_index=True)
 
         st.download_button(
@@ -279,30 +292,31 @@ if "latest_report" in st.session_state:
         key=f"comment_{doc_id}",
     )
     if st.button("Submit Decision", type="primary"):
-        if not reviewer_name.strip():
+        reviewer_clean = str(reviewer_name or "").strip()
+        comment_clean = str(comment or "").strip()
+        if not reviewer_clean:
             st.error("Reviewer name is mandatory before saving.")
-        elif not comment.strip():
+        elif not comment_clean:
             st.error("Reviewer comment is mandatory before saving.")
         else:
             update_decision(
                 doc_id,
                 decision,
-                comment.strip(),
-                reviewer_name=reviewer_name.strip(),
+                comment_clean,
+                reviewer_name=reviewer_clean,
             )
             st.success(
-                f"Audit log updated for Document #{doc_id}: {decision} by {reviewer_name.strip()}"
+                f"Audit log updated for Document #{doc_id}: {decision} by {reviewer_clean}"
             )
             st.rerun()
 
     doc_decisions_df = _normalize_history_df(get_decision_history(doc_id=doc_id))
-    with st.expander(f"Decision History for Document #{doc_id}", expanded=not doc_decisions_df.empty):
+    with st.expander(
+        f"Decision History for Document #{doc_id}",
+        expanded=not doc_decisions_df.empty,
+    ):
         if not doc_decisions_df.empty:
-            styled_doc_decisions = (
-                doc_decisions_df.style.map(_style_status, subset=["Decision"])
-                if "Decision" in doc_decisions_df.columns
-                else doc_decisions_df
-            )
+            styled_doc_decisions = _safe_style_dataframe(doc_decisions_df, ["Decision"])
             st.dataframe(styled_doc_decisions, use_container_width=True, hide_index=True)
         else:
             st.info("No decisions recorded for this document yet.")
@@ -314,71 +328,3 @@ history_df = _normalize_history_df(get_audit_history())
 trail_export_df = _normalize_history_df(get_audit_trail_export())
 
 if not history_df.empty:
-    decision_col = next(
-        (c for c in history_df.columns if "decision" in str(c).lower() and "count" not in str(c).lower()),
-        None,
-    )
-    status_col = next(
-        (c for c in history_df.columns if "status" in str(c).lower()),
-        None,
-    )
-
-    f1, f2, f3 = st.columns([1.2, 1.2, 1.2])
-    if decision_col:
-        options = ["All"] + sorted(
-            history_df[decision_col].dropna().astype(str).unique().tolist()
-        )
-        selected_decision = f1.selectbox("Filter by Decision", options)
-        filtered_df = (
-            history_df
-            if selected_decision == "All"
-            else history_df[history_df[decision_col].astype(str) == selected_decision]
-        )
-    else:
-        filtered_df = history_df
-
-    search_term = f2.text_input(
-        "Search Filename / Hash / Reviewer",
-        placeholder="e.g. sop_review.pdf or MODIFIED_CONTENT",
-    )
-    if search_term.strip():
-        mask = filtered_df.apply(
-            lambda row: search_term.lower() in " ".join(row.astype(str)).lower(),
-            axis=1,
-        )
-        filtered_df = filtered_df[mask]
-
-    f3.metric("Matching Records", len(filtered_df))
-
-    style_targets = [c for c in [status_col, "Integrity Status", decision_col] if c in filtered_df.columns]
-    styled_history = (
-        filtered_df.style.map(_style_status, subset=style_targets)
-        if style_targets
-        else filtered_df
-    )
-    st.dataframe(styled_history, use_container_width=True, hide_index=True)
-
-    exp1, exp2 = st.columns(2)
-    exp1.download_button(
-        "Download Audit History (CSV)",
-        data=filtered_df.to_csv(index=False).encode("utf-8"),
-        file_name="audit_history.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-    exp2.download_button(
-        "Download Full Audit Trail CSV (With SHA-256)",
-        data=trail_export_df.to_csv(index=False).encode("utf-8"),
-        file_name="audit_trail_full.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-    all_decisions_df = _normalize_history_df(get_decision_history())
-    with st.expander("Full Chronological Decision Log (All Documents)"):
-        if not all_decisions_df.empty:
-            st.dataframe(all_decisions_df, use_container_width=True, hide_index=True)
-        else:
-            st.info("No reviewer sign-offs recorded yet.")
-else:
-    st.info("No audit records found yet.")
